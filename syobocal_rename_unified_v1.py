@@ -8,6 +8,7 @@ if _sys.stdout is None or _sys.stderr is None:
         _console_log = open(__import__('os').devnull, 'w')
     _sys.stdout = _sys.stdout or _console_log
     _sys.stderr = _sys.stderr or _console_log
+import copy
 import re
 import json
 import os
@@ -21,6 +22,8 @@ from html.parser import HTMLParser
 import time
 import unicodedata
 from urllib.parse import urlparse, unquote
+
+import soft_theme
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -55,12 +58,27 @@ def save_settings(settings, path=None):
     temporary.replace(path)
 
 
-def request_with_retry(url, params):
+DEFAULT_HEADERS = {"User-Agent": "SyobocalRenamer/2.0"}
+
+
+def _make_http_session():
+    """One shared Session keeps HTTPS connections alive between lookups."""
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+HTTP_SESSION = _make_http_session()
+
+
+def request_with_retry(url, params, headers=None, timeout=30):
     last_error = None
     for attempt in range(3):
         try:
-            r = requests.get(url, params=params, timeout=30,
-                             headers={"User-Agent": "SyobocalRenamer/2.0"})
+            r = HTTP_SESSION.get(url, params=params, timeout=timeout,
+                                 headers=headers or DEFAULT_HEADERS)
             r.raise_for_status()
             return r
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
@@ -70,11 +88,37 @@ def request_with_retry(url, params):
     raise last_error
 
 
+# Lookup results are kept in memory while the app runs, so choosing the same
+# title again (or switching file type / mode) does not repeat the download.
+_lookup_cache = {}
+_lookup_cache_lock = threading.Lock()
+
+
+def cached_lookup(kind, key, loader):
+    cache_key = (kind, key)
+    with _lookup_cache_lock:
+        if cache_key in _lookup_cache:
+            return copy.deepcopy(_lookup_cache[cache_key])
+    value = loader()  # failures are not cached, so a retry can succeed later
+    with _lookup_cache_lock:
+        _lookup_cache[cache_key] = value
+    return copy.deepcopy(value)
+
+
+def clear_lookup_cache():
+    with _lookup_cache_lock:
+        _lookup_cache.clear()
+
+
 def api_request(params):
     return request_with_retry(API_URL, params).json()
 
 
 def search_title(keyword):
+    return cached_lookup("syobocal_search", keyword, lambda: _search_title(keyword))
+
+
+def _search_title(keyword):
     data = api_request({"Req": "TitleSearch", "Search": keyword, "Limit": 50})
     results = []
 
@@ -101,23 +145,32 @@ def search_title(keyword):
     return results
 
 
-def get_subtitles(tid):
-    response = request_with_retry(
-        DB_API_URL,
-        {"Command": "TitleLookup", "TID": tid, "Fields": "Title,SubTitles"}
-    )
-    root = ET.fromstring(response.content)
-    element = root.find(".//TitleItem/SubTitles")
-    if element is None or not element.text:
-        return {}
-
+def parse_syobocal_subtitles(text):
     result = {}
-    for line in element.text.splitlines():
+    for line in (text or "").splitlines():
         line = line.strip()
         m = re.match(r"^\*(.+?)\*(.*)$", line)
         if m and m.group(1).strip().isdigit():
             result[int(m.group(1).strip())] = m.group(2).strip()
     return result
+
+
+def syobocal_title_item(tid):
+    """Fetch the reading and subtitles in one request, cached per TID."""
+    def load():
+        response = request_with_retry(
+            DB_API_URL,
+            {"Command": "TitleLookup", "TID": tid, "Fields": "Title,TitleYomi,SubTitles"}
+        )
+        root = ET.fromstring(response.content)
+        return {"reading": root.findtext(".//TitleItem/TitleYomi", default="") or "",
+                "subtitles": parse_syobocal_subtitles(
+                    root.findtext(".//TitleItem/SubTitles", default=""))}
+    return cached_lookup("syobocal_title", str(tid), load)
+
+
+def get_subtitles(tid):
+    return syobocal_title_item(tid)["subtitles"]
 
 
 def parse_filename(filename):
@@ -133,71 +186,27 @@ def parse_filename(filename):
     episode = 1
     """
 
-    path = Path(filename)
+    stem = Path(filename).stem
 
-    stem = path.stem
+    # 「」『』の中（サブタイトル）にある数字は話数として読まない。
+    # 同じ長さの記号で塗りつぶしてから探し、作品名は元の文字列から切り出す。
+    masked = re.sub(r"「[^」]*」|『[^』]*』",
+                    lambda m: m.group(0)[0] + "\x00" * (len(m.group(0)) - 2) + m.group(0)[-1],
+                    stem)
 
-    # --------------------------------------------------------
-    # パターン1
-    #
-    # 作品名 - 01
-    # 作品名 - 01 [情報]
-    # --------------------------------------------------------
-
-    pattern = re.compile(
-        r"""
-        ^
-        (?P<title>.+?)
-        \s*-\s*
-        (?P<episode>\d+)
-        (?:\s|\[|$)
-        """,
-        re.VERBOSE
-    )
-
-    match = pattern.search(stem)
-
-    if match:
-
-        title = match.group("title").strip()
-
-        episode = int(match.group("episode"))
-
-        return {
-            "title": title,
-            "episode": episode
-        }
-
-    # --------------------------------------------------------
-    # パターン2
-    #
-    # 作品名 第01話
-    # --------------------------------------------------------
-
-    pattern = re.compile(
-        r"""
-        ^
-        (?P<title>.+?)
-        \s*
-        第
-        (?P<episode>\d+)
-        話
-        """,
-        re.VERBOSE
-    )
-
-    match = pattern.search(stem)
-
-    if match:
-
-        title = match.group("title").strip()
-
-        episode = int(match.group("episode"))
-
-        return {
-            "title": title,
-            "episode": episode
-        }
+    patterns = [
+        # 作品名 第01話 …「第N話」が明示されていれば最優先
+        re.compile(r"^(?P<title>.+?)\s*第(?P<episode>\d+)話"),
+        # 作品名 - 01 / 作品名 - 01 [情報]
+        re.compile(r"^(?P<title>.+?)\s*-\s*(?P<episode>\d+)(?:\s|\[|「|『|$)"),
+    ]
+    for pattern in patterns:
+        match = pattern.search(masked)
+        if match:
+            return {
+                "title": stem[match.start("title"):match.end("title")].strip(),
+                "episode": int(match.group("episode")),
+            }
 
     return None
 
@@ -275,9 +284,7 @@ def rename_title_folder(folder, name):
 
 
 def syobocal_title_reading(tid):
-    response = request_with_retry(DB_API_URL,
-                                  {"Command": "TitleLookup", "TID": tid, "Fields": "TitleYomi"})
-    return ET.fromstring(response.content).findtext(".//TitleItem/TitleYomi", default="")
+    return syobocal_title_item(tid)["reading"]
 
 
 class WikipediaLeadParagraphs(HTMLParser):
@@ -320,16 +327,28 @@ def wikipedia_reading_from_html(html, title):
     return ""
 
 
-def wikipedia_title_reading(page):
-    response = requests.get(WIKIPEDIA_API_URL,
-        params={"action": "parse", "page": page, "prop": "text", "format": "json", "redirects": 1},
-        headers=WIKIPEDIA_HEADERS, timeout=15)
-    response.raise_for_status()
+def wikipedia_api(params):
+    response = request_with_retry(WIKIPEDIA_API_URL, params,
+                                  headers=WIKIPEDIA_HEADERS, timeout=15)
     data = response.json()
     if "error" in data:
         raise ValueError(data["error"].get("info", "Wikipedia API error"))
-    parsed = data.get("parse", {})
-    return wikipedia_reading_from_html(parsed.get("text", {}).get("*", ""), parsed.get("title", page))
+    return data
+
+
+def wikipedia_parse(page):
+    """Article HTML, shared by the reading lookup and the episode tables."""
+    def load():
+        parsed = wikipedia_api({"action": "parse", "page": page, "prop": "text",
+                                "format": "json", "redirects": 1}).get("parse", {})
+        return {"title": parsed.get("title", page),
+                "html": parsed.get("text", {}).get("*", "")}
+    return cached_lookup("wikipedia_parse", page, load)
+
+
+def wikipedia_title_reading(page):
+    parsed = wikipedia_parse(page)
+    return wikipedia_reading_from_html(parsed["html"], parsed["title"])
 
 
 # Wikipedia uses MediaWiki's official API. Article tables vary, so subtitle
@@ -354,6 +373,10 @@ def _wiki_title_matches(title, tokens):
 
 
 def wikipedia_search(keyword):
+    return cached_lookup("wikipedia_search", keyword.strip(), lambda: _wikipedia_search(keyword))
+
+
+def _wikipedia_search(keyword):
     parsed = urlparse(keyword.strip())
     if parsed.scheme == "https" and parsed.hostname in ("ja.wikipedia.org", "ja.m.wikipedia.org") \
             and parsed.path.startswith("/wiki/"):
@@ -371,33 +394,17 @@ def wikipedia_search(keyword):
     if len(tokens) == 1:
         # Enumerate literal title prefixes so an anime article cannot be
         # omitted just because full-text search ranked it below 50 mentions.
-        response = requests.get(
-            WIKIPEDIA_API_URL,
-            params={"action": "query", "list": "allpages", "apprefix": keyword,
-                    "apnamespace": 0, "apfilterredir": "nonredirects",
-                    "aplimit": 50, "format": "json"},
-            headers=WIKIPEDIA_HEADERS, timeout=15,
-        )
-        response.raise_for_status()
-        data = response.json()
-        if "error" in data:
-            raise ValueError(data["error"].get("info", "Wikipedia API error"))
+        data = wikipedia_api({"action": "query", "list": "allpages", "apprefix": keyword,
+                              "apnamespace": 0, "apfilterredir": "nonredirects",
+                              "aplimit": 50, "format": "json"})
         for item in data.get("query", {}).get("allpages", []):
             title = item["title"]
             if title not in seen:
                 seen.add(title)
                 results.append({"title": title, "page": title, "source": "wikipedia"})
     for query in queries:
-        response = requests.get(
-            WIKIPEDIA_API_URL,
-            params={"action": "query", "list": "search", "srsearch": query,
-                    "srnamespace": 0, "srlimit": 50, "format": "json"},
-            headers=WIKIPEDIA_HEADERS, timeout=15,
-        )
-        response.raise_for_status()
-        data = response.json()
-        if "error" in data:
-            raise ValueError(data["error"].get("info", "Wikipedia API error"))
+        data = wikipedia_api({"action": "query", "list": "search", "srsearch": query,
+                              "srnamespace": 0, "srlimit": 50, "format": "json"})
         for item in data.get("query", {}).get("search", []):
             title = item["title"]
             if title not in seen:
@@ -664,17 +671,7 @@ def wikipedia_episode_table(html):
 
 
 def wikipedia_subtitle_groups(page):
-    response = requests.get(
-        WIKIPEDIA_API_URL,
-        params={"action": "parse", "page": page, "prop": "text", "format": "json",
-                "redirects": 1},
-        headers=WIKIPEDIA_HEADERS, timeout=15,
-    )
-    response.raise_for_status()
-    data = response.json()
-    if "error" in data:
-        raise ValueError(data["error"].get("info", "Wikipedia API error"))
-    return wikipedia_episode_groups(data.get("parse", {}).get("text", {}).get("*", ""))
+    return wikipedia_episode_groups(wikipedia_parse(page)["html"])
 
 
 def wikipedia_subtitles(page):
@@ -760,12 +757,155 @@ def validate_and_rename(targets):
         return 0, errors
     return len(moves), []
 
+
+# ------------------------------------------------------------------
+# Rename history / undo
+#
+# Every successful rename (files or the title folder) is stored as
+# "old path -> new path" in rename_history.json next to settings.json.
+# Each entry and each undo gets a sequence number, so an older file entry
+# can still be undone after the folder containing it was renamed later.
+# ------------------------------------------------------------------
+HISTORY_LIMIT = 100
+
+
+def history_path():
+    return settings_path().with_name("rename_history.json")
+
+
+def load_history(path=None):
+    try:
+        value = json.loads((path or history_path()).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(value, list):
+        return []
+    return [e for e in value if isinstance(e, dict) and isinstance(e.get("moves"), list)
+            and e.get("kind") in ("files", "folder")]
+
+
+def save_history(entries, path=None):
+    path = path or history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(entries[-HISTORY_LIMIT:], ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+    temporary.replace(path)
+
+
+def _next_history_seq(entries):
+    numbers = [0]
+    for entry in entries:
+        for key in ("seq", "undone_seq"):
+            if isinstance(entry.get(key), int):
+                numbers.append(entry[key])
+    return max(numbers) + 1
+
+
+def record_history(kind, moves, label="", path=None):
+    """Append one executed operation. moves: [(old_path, new_path), ...]."""
+    moves = [[str(Path(old).absolute()), str(Path(new).absolute())]
+             for old, new in moves if Path(old) != Path(new)]
+    if not moves:
+        return None
+    entries = load_history(path)
+    seq = _next_history_seq(entries)
+    entry = {"id": f"{int(time.time() * 1000)}-{seq}", "seq": seq,
+             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind,
+             "label": label, "moves": moves, "undone": False}
+    entries.append(entry)
+    save_history(entries, path)
+    return entry
+
+
+def _same_or_inside(path, folder):
+    """Return the relative part if path is folder or inside it (Windows-style compare)."""
+    p = os.path.normpath(str(path))
+    f = os.path.normpath(str(folder)).rstrip("\\/")
+    if os.path.normcase(p) == os.path.normcase(f):
+        return Path()
+    if os.path.normcase(p).startswith(os.path.normcase(f) + os.sep):
+        return Path(p[len(f) + 1:])
+    return None
+
+
+def current_location(path, entry, entries):
+    """Follow folder renames (and their undos) made after `entry` to find where
+    a path recorded in `entry` is now."""
+    events = []
+    for other in entries:
+        if other is entry or other.get("kind") != "folder" or not other.get("moves"):
+            continue
+        old, new = other["moves"][0]
+        if isinstance(other.get("seq"), int):
+            events.append((other["seq"], old, new))
+        if other.get("undone") and isinstance(other.get("undone_seq"), int):
+            events.append((other["undone_seq"], new, old))
+    path = Path(path)
+    for seq, source, destination in sorted(events):
+        if seq <= entry.get("seq", 0):
+            continue
+        relative = _same_or_inside(path, source)
+        if relative is not None:
+            path = Path(destination) / relative
+    return path
+
+
+def undo_history_entry(entry_id, path=None):
+    """Undo one history entry. Returns (count, errors, reversed_moves).
+
+    Nothing is changed unless every file can go back to its original name:
+    a missing renamed file or an existing file at the original name stops it.
+    """
+    entries = load_history(path)
+    entry = next((e for e in entries if e.get("id") == entry_id), None)
+    if entry is None:
+        return 0, ["指定された履歴が見つかりません。"], []
+    if entry.get("undone"):
+        return 0, ["この操作は既に元に戻されています。"], []
+    pairs = [(current_location(new, entry, entries), current_location(old, entry, entries))
+             for old, new in entry["moves"]]
+    if entry["kind"] == "folder":
+        current, original = pairs[0]
+        if current.parent != original.parent:
+            return 0, ["フォルダの場所が変わっているため元に戻せません。"], []
+        if not current.is_dir():
+            return 0, [f"変更後のフォルダが見つかりません: {current}"], []
+        try:
+            rename_title_folder(current, original.name)
+        except (OSError, ValueError) as error:
+            return 0, [f"フォルダ名を元に戻せません: {error}"], []
+        count = 1
+    else:
+        missing = [str(current) for current, _ in pairs if not current.is_file()]
+        if missing:
+            return 0, ["リネーム後のファイルが見つからないため中止しました"
+                       "（後の操作で移動・変更された可能性があります）:\n" +
+                       "\n".join(missing[:10])], []
+        count, errors = validate_and_rename(pairs)
+        if errors:
+            return 0, ["元に戻す操作を中止しました。"] + errors, []
+    entries = load_history(path)
+    for e in entries:
+        if e.get("id") == entry_id:
+            e["undone"] = True
+            e["undone_seq"] = _next_history_seq(entries)
+            e["undone_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    save_history(entries, path)
+    return count, [], pairs
+
+
+def latest_undoable_entry(entries):
+    return next((e for e in reversed(entries) if not e.get("undone")), None)
+
+
 class AnimeRenamerApp:
     def __init__(self, root):
         self.root = root
+        soft_theme.apply(root)
         self.root.title("アニメリネーマー")
-        self.root.geometry("1150x760")
-        self.root.minsize(900, 650)
+        self.root.geometry("1180x900")
+        self.root.minsize(1080, 760)
 
         self.files = []
         self.search_results = []
@@ -781,15 +921,19 @@ class AnimeRenamerApp:
         self.build_gui()
 
     def build_gui(self):
-        main = ttk.Frame(self.root, padding=10)
+        outer = ttk.Frame(self.root, padding=(24, 18, 24, 14))
+        outer.pack(fill="both", expand=True)
+        soft_theme.header(outer, "アニメリネーマー", "作品を検索して、話数とサブタイトルの付いた名前にまとめて変更します。").pack(fill="x", pady=(0, 14))
+        main = ttk.Frame(outer)
         main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
+        main.columnconfigure(0, weight=3)
+        main.columnconfigure(1, weight=2, minsize=385)
         main.rowconfigure(5, weight=1)
         self._active_combo = None
         self._combo_opening = False
 
         f = ttk.LabelFrame(main, text="フォルダ")
-        f.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        f.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         f.columnconfigure(0, weight=1)
         self.folder_var = tk.StringVar()
         self.folder_entry = ttk.Entry(f, textvariable=self.folder_var)
@@ -801,14 +945,14 @@ class AnimeRenamerApp:
                         command=self.on_file_type_changed).grid(row=1, column=0,
                                                                  sticky="w", padx=5, pady=(0, 5))
         f = ttk.LabelFrame(main, text="作品検索")
-        f.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        f.grid(row=1, column=0, sticky="nsew", pady=(0, 8), padx=(0, 14))
         f.columnconfigure(1, weight=1)
         ttk.Label(f, text="検索:").grid(row=0, column=0, padx=5)
         self.search_var = tk.StringVar()
         e = ttk.Entry(f, textvariable=self.search_var)
         e.grid(row=0, column=1, sticky="ew", padx=5, pady=5)
         e.bind("<Return>", lambda event: self.search())
-        ttk.Button(f, text="検索", command=self.search).grid(row=0, column=2, padx=5)
+        ttk.Button(f, text="検索", style="Accent.TButton", command=self.search).grid(row=0, column=2, padx=5)
         self.wikipedia_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text="Wikipediaから取得", variable=self.wikipedia_var).grid(
             row=0, column=3, padx=5)
@@ -834,9 +978,9 @@ class AnimeRenamerApp:
         self.wikipedia_group_box.bind("<<ComboboxSelected>>", self.on_wikipedia_group_selected)
 
         folder_section = ttk.Frame(main)
-        folder_section.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        folder_section.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         folder_section.columnconfigure(0, weight=1)
-        self.folder_toggle_button = ttk.Button(folder_section, command=self.toggle_folder_options)
+        self.folder_toggle_button = ttk.Button(folder_section, style="Quiet.TButton", command=self.toggle_folder_options)
         self.folder_toggle_button.grid(row=0, column=0, sticky="w")
         self.folder_options = folder_options = ttk.Frame(folder_section)
         folder_options.grid(row=1, column=0, sticky="ew", padx=5, pady=(4, 0))
@@ -856,45 +1000,49 @@ class AnimeRenamerApp:
         self.folder_reading_var.trace_add("write", self.on_folder_initial_changed)
         self.update_folder_options_visibility()
 
-        f = ttk.LabelFrame(main, text="検索結果（クリックでフォルダ名選択・ダブルクリックでプレビュー作成）")
-        f.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        f = ttk.LabelFrame(main, text="検索結果")
+        f.grid(row=1, column=1, sticky="nsew", pady=(0, 8))
+        f.rowconfigure(0, weight=1)
         f.columnconfigure(0, weight=1)
-        self.result_listbox = tk.Listbox(f, height=5, exportselection=False)
-        self.result_listbox.grid(row=0, column=0, sticky="ew", padx=5, pady=5)
+        self.result_listbox = tk.Listbox(f, height=4, exportselection=False)
+        self.result_listbox.grid(row=0, column=0, sticky="nsew")
+        ttk.Label(f, text="クリックでフォルダ名に反映、ダブルクリックでプレビューを作成します。", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.result_listbox.bind("<Double-Button-1>", self.on_result_double_click)
         self.result_listbox.bind("<<ListboxSelect>>", self.on_result_selected)
 
         self.mode_hint_var = tk.StringVar(value=(
             "ファイル名の自然順で並べ、除外されていないファイルに1から連番を割り当てます。"))
-        ttk.Label(main, textvariable=self.mode_hint_var).grid(
-            row=4, column=0, sticky="w", pady=(0, 5))
+        ttk.Label(main, textvariable=self.mode_hint_var, style="Muted.TLabel").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(0, 5))
 
         f = ttk.LabelFrame(main, text="プレビュー")
-        f.grid(row=5, column=0, sticky="nsew")
+        f.grid(row=5, column=0, columnspan=2, sticky="nsew")
         f.columnconfigure(0, weight=1)
         f.rowconfigure(0, weight=1)
         columns = ("original", "new", "status")
-        self.tree = ttk.Treeview(f, columns=columns, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(f, columns=columns, show="headings", height=6, selectmode="extended")
         for col, heading_text in [("original", "現在のファイル名"), ("new", "新しいファイル名"), ("status", "状態")]:
-            self.tree.heading(col, text=heading_text)
-        self.tree.column("original", width=360)
-        self.tree.column("new", width=650)
-        self.tree.column("status", width=110, anchor="center")
+            self.tree.heading(col, text=heading_text, anchor="center" if col == "status" else "w")
+        self.tree.column("original", width=330)
+        self.tree.column("new", width=540)
+        self.tree.column("status", width=90, stretch=False, anchor="center")
         self.tree.grid(row=0, column=0, sticky="nsew")
         sb = ttk.Scrollbar(f, orient="vertical", command=self.tree.yview)
-        sb.grid(row=0, column=1, sticky="ns")
+        sb.grid(row=0, column=1, sticky="ns", padx=(4, 0))
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.bind("<Double-Button-1>", self.on_preview_double_click)
         self.tree.bind("<ButtonRelease-1>", self.on_status_click, add="+")
 
         f = ttk.Frame(main)
-        f.grid(row=6, column=0, sticky="ew", pady=(8, 0))
+        f.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(12, 0))
         ttk.Button(f, text="選択を除外／解除", command=self.toggle_exclusion).pack(side="left")
-        ttk.Button(f, text="リネーム実行", command=self.rename_files).pack(side="left", padx=(10, 0))
+        ttk.Button(f, text="リネーム実行", style="Accent.TButton", command=self.rename_files).pack(side="right", padx=(10, 0))
+        ttk.Button(f, text="履歴から元に戻す…", style="Quiet.TButton", command=self.open_history_window).pack(side="left", padx=(10, 0))
+        ttk.Button(f, text="直前の操作を元に戻す", style="Quiet.TButton", command=self.undo_latest).pack(side="left")
 
         self.status_var = tk.StringVar(value="フォルダを選択してください。")
-        ttk.Label(main, textvariable=self.status_var, relief="sunken", anchor="w").grid(
-            row=7, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(main, textvariable=self.status_var, style="Status.TLabel", anchor="w").grid(
+            row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.setup_folder_drop(self.root)
         self.root.bind_all("<Button-1>", self._close_combo_on_click, add="+")
 
@@ -1152,6 +1300,7 @@ class AnimeRenamerApp:
         except Exception as error:
             messagebox.showerror("フォルダ名の変更に失敗", str(error))
             return
+        self.save_history_entry("folder", [(old, new_folder)], f"フォルダ名 {old.name} → {new_folder.name}")
         self._destroy_active_combo()
         self.files = [new_folder / relatives[path] for path in self.files]
         for iid, relative in row_relatives.items():
@@ -1462,13 +1611,138 @@ class AnimeRenamerApp:
         if errors:
             messagebox.showerror("リネーム失敗", "\n\n".join(errors))
         else:
-            messagebox.showinfo("完了", f"{success}件のファイルをリネームしました。")
+            title = self.selected_title["title"] if self.selected_title else ""
+            self.save_history_entry("files", targets, f"{title}（{success}件）")
+            messagebox.showinfo("完了", f"{success}件のファイルをリネームしました。\n"
+                                "「直前の操作を元に戻す」で元の名前に戻せます。")
         self.status_var.set(f"リネーム完了：{success}件")
         if self.selected_paths is None:
             self.load_files()
         else:
             renamed = dict(targets) if not errors else {}
             self.load_selected_files([renamed.get(path, path) for path in self.selected_paths])
+
+    # ---------------- 履歴・元に戻す ----------------
+    def save_history_entry(self, kind, moves, label):
+        try:
+            record_history(kind, moves, label)
+        except OSError as error:
+            messagebox.showwarning("履歴を保存できません",
+                                   f"リネームは完了しましたが、取り消し用の履歴を保存できませんでした。\n\n{error}")
+
+    def undo_latest(self):
+        entry = latest_undoable_entry(load_history())
+        if entry is None:
+            messagebox.showinfo("元に戻す", "元に戻せる操作がありません。")
+            return
+        self.undo_entry(entry)
+
+    def undo_entry(self, entry, parent=None):
+        moves = entry["moves"]
+        lines = [f"{Path(new).name}\n  → {Path(old).name}" for old, new in moves[:8]]
+        if len(moves) > 8:
+            lines.append(f"…ほか{len(moves) - 8}件")
+        kind = "フォルダ名" if entry["kind"] == "folder" else f"{len(moves)}件のファイル名"
+        if not messagebox.askyesno("元に戻す",
+                                   f"{entry.get('time', '')} の操作を元に戻し、{kind}を元の名前に戻します。\n\n"
+                                   + "\n".join(lines) + "\n\n実行しますか？", parent=parent):
+            return False
+        count, errors, pairs = undo_history_entry(entry["id"])
+        if errors:
+            messagebox.showerror("元に戻せません", "\n\n".join(errors), parent=parent)
+            return False
+        self.after_undo(entry, pairs)
+        messagebox.showinfo("元に戻しました", f"{kind}を元に戻しました。", parent=parent)
+        self.status_var.set(f"元に戻しました：{entry.get('label', '')}")
+        return True
+
+    def after_undo(self, entry, pairs):
+        """Refresh the loaded files so the preview shows the restored names."""
+        self._destroy_active_combo()
+        def restored(path):
+            for current, original in pairs:
+                relative = _same_or_inside(Path(path).absolute(), current)
+                if relative is not None:
+                    return original / relative if relative.parts else original
+            return Path(path)
+
+        if self.selected_paths is not None:
+            self.load_selected_files([restored(p) for p in self.selected_paths], allow_empty=True)
+            return
+        folder = self.folder_var.get().strip()
+        if not folder:
+            return
+        if entry["kind"] == "folder":
+            self.folder_var.set(str(restored(folder)))
+        if Path(self.folder_var.get().strip()).is_dir():
+            self.load_files(reset_groups=False)
+
+    def open_history_window(self):
+        window = tk.Toplevel(self.root)
+        window.title("リネーム履歴")
+        window.geometry("900x520")
+        window.transient(self.root)
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(0, weight=1)
+        window.rowconfigure(1, weight=1)
+        columns = ("time", "kind", "label", "count", "state")
+        tree = ttk.Treeview(window, columns=columns, show="headings", height=6, selectmode="browse")
+        for col, text, width in [("time", "日時", 150), ("kind", "種類", 80), ("label", "内容", 420),
+                                 ("count", "件数", 60), ("state", "状態", 120)]:
+            tree.heading(col, text=text)
+            tree.column(col, width=width, anchor="w" if col == "label" else "center")
+        tree.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 4))
+        detail = tk.Text(window, height=10, wrap="none")
+        detail.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
+        buttons = ttk.Frame(window)
+        buttons.grid(row=2, column=0, sticky="ew", padx=8, pady=(4, 8))
+        entries_by_iid = {}
+
+        def refresh():
+            tree.delete(*tree.get_children())
+            entries_by_iid.clear()
+            for entry in reversed(load_history()):
+                state = f"元に戻し済み" if entry.get("undone") else "実行済み"
+                iid = tree.insert("", tk.END, values=(
+                    entry.get("time", ""), "フォルダ" if entry["kind"] == "folder" else "ファイル",
+                    entry.get("label", ""), len(entry["moves"]), state))
+                entries_by_iid[iid] = entry
+            children = tree.get_children()
+            if children:
+                tree.selection_set(children[0])
+                tree.focus(children[0])
+            show_detail()
+
+        def show_detail(event=None):
+            detail.configure(state="normal")
+            detail.delete("1.0", tk.END)
+            selection = tree.selection()
+            if selection and selection[0] in entries_by_iid:
+                for old, new in entries_by_iid[selection[0]]["moves"]:
+                    detail.insert(tk.END, f"{Path(old).name}\n    → {Path(new).name}\n")
+                    detail.insert(tk.END, f"    （場所: {Path(old).parent}）\n")
+            detail.configure(state="disabled")
+
+        def undo_selected():
+            selection = tree.selection()
+            if not selection or selection[0] not in entries_by_iid:
+                messagebox.showinfo("未選択", "元に戻す操作を選択してください。", parent=window)
+                return
+            entry = entries_by_iid[selection[0]]
+            if entry.get("undone"):
+                messagebox.showinfo("元に戻す", "この操作は既に元に戻されています。", parent=window)
+                return
+            if self.undo_entry(entry, parent=window):
+                refresh()
+
+        tree.bind("<<TreeviewSelect>>", show_detail)
+        tree.bind("<Double-Button-1>", lambda event: undo_selected())
+        ttk.Label(buttons, text="新しい操作から順に戻すと確実です。衝突や見つからないファイルがあれば何も変更せず中止します。",
+                  style="Muted.TLabel").pack(side="left")
+        ttk.Button(buttons, text="閉じる", command=window.destroy).pack(side="right")
+        ttk.Button(buttons, text="選択した操作を元に戻す", style="Accent.TButton",
+                   command=undo_selected).pack(side="right", padx=(0, 8))
+        refresh()
 
     def show_error(self, message, error):
         self.status_var.set(message)
